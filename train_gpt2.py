@@ -1,7 +1,9 @@
 import math
+import time
 from dataclasses import dataclass
 from typing import cast
 
+import tiktoken
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
@@ -245,3 +247,144 @@ class GPT(nn.Module):
             optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused
         )
         return optimizer
+
+
+# -----------------------------------------------------------------------------
+# Data
+
+
+class DataLoaderLite:
+    """Streams (x, y) batches of B sequences of length T from input.txt."""
+
+    def __init__(self, B: int, T: int):
+        self.B = B
+        self.T = T
+
+        encoding = tiktoken.get_encoding("gpt2")
+        with open("input.txt") as f:
+            text = f.read()
+        tokens = encoding.encode(text)
+        self.tokens = torch.tensor(tokens)
+
+        print(f"Loaded {len(tokens)} tokens")
+        print(f"1 epoch = {len(tokens) // (B * T)} batches")
+
+        self.current_position = 0
+
+    def next_batch(self):
+        B, T = self.B, self.T
+        buff = self.tokens[self.current_position : self.current_position + B * T + 1]
+        x = buff[: B * T].view(B, T)
+        y = buff[1:].view(B, T)
+        self.current_position += B * T
+        # reset if the *next* batch would run past the end of the data
+        if self.current_position + (B * T + 1) > len(self.tokens):
+            self.current_position = 0
+        return x, y
+
+
+# -----------------------------------------------------------------------------
+# Learning rate schedule: linear warmup, then cosine decay to min_lr
+
+max_lr = 6e-4
+min_lr = max_lr * 0.1
+warmup_steps = 10
+max_steps = 50
+
+
+def get_lr(it: int) -> float:
+    # it is 0-based
+    if it < warmup_steps:  # linear warmup: 0 -> max_lr
+        return (it + 1) * max_lr / warmup_steps
+    if it > max_steps:  # after the schedule: hold at min_lr
+        return min_lr
+    decay_ratio = (it - warmup_steps) / (max_steps - warmup_steps)  # 0 -> 1
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))  # 1 -> 0
+    return min_lr + coeff * (max_lr - min_lr)
+
+
+# -----------------------------------------------------------------------------
+# Helpers
+
+
+def get_device() -> str:
+    """Return the best available device: cuda > mps > cpu."""
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def syncronize_device(device: str):
+    if device == "cuda":
+        torch.cuda.synchronize()
+    elif device == "mps":
+        torch.mps.synchronize()
+
+
+# -----------------------------------------------------------------------------
+# Training:  python train_gpt2.py
+
+if __name__ == "__main__":
+    # Optimisation 2: TF32 for float32 matmuls (set before compiling)
+    torch.set_float32_matmul_precision("high")
+
+    device = get_device()
+    print(f"using device: {device}")
+
+    torch.manual_seed(1337)
+    if device == "cuda":
+        torch.cuda.manual_seed(1337)
+
+    # optimisation 5: vocab_size rounded up to a multiple of 128
+    model = GPT(GPTConfig(vocab_size=50304))
+    model.to(device)
+    # Optimisation 1
+    model = torch.compile(model)
+
+    optimizer = model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device_type=device)
+
+    total_batch_size = 524288  # 2**19, ~0.5M tokens per optimizer step
+    B, T = 16, 1024
+
+    assert total_batch_size % (B * T) == 0, "total_batch_size must be divisible by B * T"
+    grad_accum_steps = total_batch_size // (B * T)  # 524288 / 16384 = 32
+    print(f"total desired batch size: {total_batch_size}")
+    print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
+    print(f"=> micro batch size: {B}")
+    print(f"=> Sequence length {T}")
+
+    train_loader = DataLoaderLite(B, T)
+
+    for step in range(max_steps):
+        t0 = time.time()
+        optimizer.zero_grad()
+        loss_accum = 0.0
+
+        for micro_step in range(grad_accum_steps):
+            x, y = train_loader.next_batch()
+            x, y = x.to(device), y.to(device)
+
+            with torch.autocast(device_type=device, dtype=torch.bfloat16):
+                logits, loss = model(x, y)
+
+            loss = loss / grad_accum_steps
+            loss_accum += loss.detach()
+            loss.backward()
+
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        lr = get_lr(step)
+
+        for param_group in optimizer.param_groups:
+            param_group["lr"] = lr
+
+        optimizer.step()
+        syncronize_device(device)
+        t1 = time.time()
+        dt = (t1 - t0) * 1000  # in ms
+        tokens_per_sec = (B * T * grad_accum_steps) / (t1 - t0)
+        print(
+            f"step {step:4d} | loss {loss_accum.item():.6f} | lr {lr:.4e} | norm {norm:.4f} "
+            f"| dt {dt:.2f}ms | tok/sec {tokens_per_sec:.2f}"
+        )
