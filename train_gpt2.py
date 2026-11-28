@@ -54,14 +54,16 @@ class CausalSelfAttention(nn.Module):
             1, 2
         )  # (B,T,nh,hs) -> (B,nh,T,hs)
 
-        att = q @ k.transpose(-2, -1) * (1.0 / math.sqrt(k.size(-1)))  # (B,nh,T,T)
-        att = att.masked_fill(
-            self.bias[:, :, :T, :T] == 0, float("-inf")
-        )  # (B,nh,T,T), future positions -> -inf
-        att = F.softmax(att, dim=-1)  # (B,nh,T,T), each row sums to 1
-        y = att @ v  # (B,nh,T,T) * (B,nh,T,hs) -> (B,nh,T,hs)
-        y = y.transpose(1, 2).contiguous().view(B, T, C)
+        # att = q @ k.transpose(-2, -1) * (1.0 / math.sqrt(k.size(-1)))  # (B,nh,T,T)
+        # att = att.masked_fill(
+        #     self.bias[:, :, :T, :T] == 0, float("-inf")
+        # )  # (B,nh,T,T), future positions -> -inf
+        # att = F.softmax(att, dim=-1)  # (B,nh,T,T), each row sums to 1
+        # y = att @ v  # (B,nh,T,T) * (B,nh,T,hs) -> (B,nh,T,hs)
+        # Optimisation 3: Replaced the above line of code with flash attention
 
+        y = F.scaled_dot_product_attention(q,k,v, is_causal=True)
+        y = y.transpose(1, 2).contiguous().view(B, T, C)
         y = self.c_proj(y)
 
         return y
@@ -217,3 +219,29 @@ class GPT(nn.Module):
                     sd[k].copy_(sd_hf[k])
 
         return model
+
+    def configure_optimizers(self, weight_decay, learning_rate, device_type):
+        """AdamW with weight decay on 2-D params only, fused on CUDA."""
+        # all parameters that require gradients
+        param_dict = {pn: p for pn, p in self.named_parameters() if p.requires_grad}
+
+        # 2-D and above (matmul weights, embeddings) get weight decay;
+        # 1-D (biases, LayerNorm weights and biases) don't
+        decay_params = [p for p in param_dict.values() if p.dim() >= 2]
+        nodecay_params = [p for p in param_dict.values() if p.dim() < 2]
+        optim_groups = [
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": nodecay_params, "weight_decay": 0.0},
+        ]
+        num_decay = sum(p.numel() for p in decay_params)
+        num_nodecay = sum(p.numel() for p in nodecay_params)
+        print(f"decayed tensors: {len(decay_params)}, with {num_decay:,} parameters")
+        print(f"non-decayed tensors: {len(nodecay_params)}, with {num_nodecay:,} parameters")
+
+        # fused AdamW: one GPU kernel for the whole update (CUDA only)
+        use_fused = device_type == "cuda"
+        print(f"using fused AdamW: {use_fused}")
+        optimizer = torch.optim.AdamW(
+            optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused
+        )
+        return optimizer
