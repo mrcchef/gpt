@@ -1,3 +1,4 @@
+import argparse
 import math
 import time
 from dataclasses import dataclass
@@ -253,12 +254,23 @@ class GPT(nn.Module):
 
 
 # -----------------------------------------------------------------------------
-# Learning rate schedule: linear warmup, then cosine decay to min_lr
+# Training configuration
+# Inputs are chosen; everything below them is derived.
 
+total_tokens = 1_000_000_000  # token budget: 1B tokens of FineWeb-Edu (one pass over 10 shards)
+total_batch_size = 524_288    # global batch in tokens per optimizer step (2**19, GPT-3 for 125M)
+T = 1024                      # sequence length (GPT-2 block_size)
+warmup_frac = 0.0375          # warmup as a fraction of the run (715 / 19073 in the video)
 max_lr = 6e-4
 min_lr = max_lr * 0.1
-warmup_steps = 10
-max_steps = 50
+
+max_steps = total_tokens // total_batch_size     # 1907
+warmup_steps = round(warmup_frac * max_steps)    # 72
+
+eval_interval = 100   # validation every 100 steps and on the last step (21 evaluations)
+val_loss_steps = 20   # val batches per rank per evaluation: 20 x 64 x 1024 = 1.3M tokens on 1 GPU
+
+# Learning rate schedule: linear warmup, then cosine decay to min_lr
 
 
 def get_lr(it: int) -> float:
@@ -285,6 +297,13 @@ def syncronize_device(device: str):
 # Training:  python train_gpt2.py
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train GPT-2 (124M)")
+    parser.add_argument("--micro_batch", type=int, default=64,
+                        help="sequences per forward/backward (B); 64 is the largest that fits an A100 80GB")
+    parser.add_argument("--stop_after", type=int, default=None,
+                        help="stop after this many steps (for tests); the LR schedule still uses max_steps")
+    args = parser.parse_args()
+
     ddp = int(os.environ.get("RANK",-1))!=-1
 
     if ddp:
@@ -310,7 +329,8 @@ if __name__ == "__main__":
     # Optimisation 2: TF32 for float32 matmuls (set before compiling)
     torch.set_float32_matmul_precision("high")
 
-    print(f"using device_type: {device_type}")
+    if master_process:
+        print(f"using device_type: {device_type}")
 
     torch.manual_seed(1337)
     if device_type == "cuda":
@@ -329,20 +349,48 @@ if __name__ == "__main__":
 
     optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device_type=device_type)
 
-    total_batch_size = 524288  # 2**19, ~0.5M tokens per optimizer step
-    B, T = 16, 1024
+    B = args.micro_batch
 
     assert total_batch_size % (B * T* ddp_world_size) == 0, "total_batch_size must be divisible by B * T * ddp_world_size"
-    grad_accum_steps = total_batch_size // (B * T * ddp_world_size)  # 524288 / 16384 = 32
+    grad_accum_steps = total_batch_size // (B * T * ddp_world_size)  # 524288 / (64 * 1024 * 1) = 8
+    
     if master_process:
-        print(f"total desired batch size: {total_batch_size}")
+        print(f"token budget: {total_tokens:,}")
+        print(f"total desired batch size: {total_batch_size:,} tokens")
+        print(f"=> micro batch size: {B}, sequence length: {T}, data parallel: {ddp_world_size}")
         print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
-        print(f"=> micro batch size: {B}")
-        print(f"=> Sequence length {T}")
+        print(f"=> max_steps: {max_steps} ({max_steps * total_batch_size:,} tokens), warmup_steps: {warmup_steps}")
 
-    train_loader = DataLoaderLite(B, T, ddp_rank, ddp_world_size)
+    train_loader = DataLoaderLite(B, T, ddp_rank, ddp_world_size, split="train")
+    val_loader = DataLoaderLite(B, T, ddp_rank, ddp_world_size, split="val")
 
     for step in range(max_steps):
+        if args.stop_after is not None and step >= args.stop_after:
+            break
+
+        last_step = (step == max_steps - 1)
+
+        if step%eval_interval==0 or last_step:
+            model.eval()
+            val_loader.reset()
+            with torch.no_grad():
+                val_loss_accum = torch.zeros((),device=device)
+                for _ in range(val_loss_steps):
+                    x,y = val_loader.next_batch()
+                    x,y = x.to(device), y.to(device)
+                    with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                        logits, loss = model(x,y)
+                    val_loss_accum += loss.detach() / val_loss_steps  # a mean over the batches
+                
+            if ddp:
+                all_reduce(val_loss_accum, op=ReduceOp.AVG)
+            
+            if master_process:
+                print(f"step {step:4d} | val loss {val_loss_accum.item():.4f}")
+            
+            model.train()
+
+
         t0 = time.time()
         optimizer.zero_grad()
         loss_accum = 0.0
@@ -377,9 +425,11 @@ if __name__ == "__main__":
         dt = (t1 - t0) * 1000  # in ms
         tokens_per_sec = (B * T * grad_accum_steps * ddp_world_size ) / (t1 - t0)
         if master_process:
+            # peak GPU memory used so far by this process
+            mem = f" | peak mem {torch.cuda.max_memory_allocated() / 1e9:.1f}GB" if device_type == "cuda" else ""
             print(
                 f"step {step:4d} | loss {loss_accum:.6f} | lr {lr:.4e} | norm {norm:.4f} "
-                f"| dt {dt:.2f}ms | tok/sec {tokens_per_sec:.2f}"
+                f"| dt {dt:.2f}ms | tok/sec {tokens_per_sec:.2f}{mem}"
             )
 
     if ddp:
