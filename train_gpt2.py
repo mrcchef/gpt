@@ -10,7 +10,7 @@ from torch.distributed import init_process_group, destroy_process_group, all_red
 import torch.nn as nn
 from torch.nn import functional as F
 
-from utils import DataLoaderLite
+from utils import DataLoaderLite, get_device
 import os
 from torch.nn.parallel import DistributedDataParallel as DDP
 
@@ -332,9 +332,22 @@ def syncronize_device(device: str):
 
 
 # -----------------------------------------------------------------------------
-# Training:  python train_gpt2.py
+# Training building blocks
 
-if __name__ == "__main__":
+
+@dataclass
+class Dist:
+    """Who this process is: set from torchrun's env vars, or single-process defaults."""
+    ddp: bool
+    rank: int
+    local_rank: int
+    world_size: int
+    device: str       # where tensors go, e.g. "cuda:3"
+    device_type: str  # what kind of device, e.g. "cuda" (autocast, fused, sync)
+    master: bool      # rank 0: prints, logs and saves
+
+
+def parse_args():
     parser = argparse.ArgumentParser(description="Train GPT-2 (124M)")
     parser.add_argument("--micro_batch", type=int, default=64,
                         help="sequences per forward/backward (B); 64 is the largest that fits an A100 80GB")
@@ -344,214 +357,243 @@ if __name__ == "__main__":
                         help="folder for this run's log.txt and checkpoints")
     parser.add_argument("--resume", default=None,
                         help="checkpoint to continue from: a path, or 'latest' for the newest in --log_dir")
-    args = parser.parse_args()
+    return parser.parse_args()
 
-    ddp = int(os.environ.get("RANK",-1))!=-1
 
-    if ddp:
+def setup_distributed() -> Dist:
+    """torchrun sets RANK / LOCAL_RANK / WORLD_SIZE; plain python doesn't."""
+    if int(os.environ.get("RANK", -1)) != -1:
         init_process_group(backend="nccl")
-        ddp_rank = int(os.environ.get("RANK"))
-        ddp_local_rank=int(os.environ.get("LOCAL_RANK"))
-        ddp_world_size= int(os.environ.get("WORLD_SIZE"))
-        device=f"cuda:{ddp_local_rank}"
+        rank = int(os.environ["RANK"])
+        local_rank = int(os.environ["LOCAL_RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
+        device = f"cuda:{local_rank}"
         torch.cuda.set_device(device)
-        master_process = ddp_rank == 0
+        return Dist(True, rank, local_rank, world_size, device, "cuda", rank == 0)
+    device = get_device()
+    return Dist(False, 0, 0, 1, device, device.split(":")[0], True)
 
-    else:
-        from utils import get_device
-        
-        ddp_rank=0
-        ddp_local_rank=0
-        ddp_world_size = 1
-        master_process = True
-        device=get_device()
 
-    device_type = device.split(":")[0]
+def load_checkpoint(resume: str | None, log_dir: str, device: str):
+    """Return (checkpoint, path), or (None, None) for a fresh run."""
+    if resume is None:
+        return None, None
+    path = find_latest_checkpoint(log_dir) if resume == "latest" else resume
+    return torch.load(path, map_location=device, weights_only=True), path
 
-    # Optimisation 2: TF32 for float32 matmuls (set before compiling)
-    torch.set_float32_matmul_precision("high")
 
-    if master_process:
-        print(f"using device_type: {device_type}")
-
-    torch.manual_seed(1337)
-    if device_type == "cuda":
-        torch.cuda.manual_seed(1337)
-
-    # ---- resume: load the checkpoint first, so start_step is known everywhere below ----
-    checkpoint, ckpt_path = None, None
-    if args.resume is not None:
-        ckpt_path = find_latest_checkpoint(args.log_dir) if args.resume == "latest" else args.resume
-        checkpoint = torch.load(ckpt_path, map_location=device, weights_only=True)
-        if master_process:
-            print(f"resuming from {ckpt_path} at step {checkpoint['step']}")
-    start_step = checkpoint["step"] if checkpoint else 0
-
+def build_model(checkpoint, dist: Dist):
+    """Return (raw_model, model): weights go into the plain model before compile/DDP wrap it."""
     # optimisation 5: vocab_size rounded up to a multiple of 128
-    model_config = GPTConfig(**checkpoint["config"]) if checkpoint else GPTConfig(vocab_size=50304)
-    model = GPT(model_config)
-    model.to(device)
+    config = GPTConfig(**checkpoint["config"]) if checkpoint else GPTConfig(vocab_size=50304)
+    raw_model = GPT(config)
+    raw_model.to(dist.device)
     if checkpoint:
-        model.load_state_dict(checkpoint["model"])  # plain model: no _orig_mod. / module. prefixes
-    raw_model = model
-    # Optimisation 1
-    model = torch.compile(model)
-    if ddp:
-        model=DDP(model,device_ids=[ddp_local_rank])
+        raw_model.load_state_dict(checkpoint["model"])  # plain model: no _orig_mod. / module. prefixes
+    model = torch.compile(raw_model)  # optimisation 1
+    if dist.ddp:
+        model = DDP(model, device_ids=[dist.local_rank])
+    return raw_model, model
 
-    optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device_type=device_type)
+
+def build_optimizer(raw_model, checkpoint, dist: Dist):
+    optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=max_lr, device_type=dist.device_type)
     if checkpoint:
         optimizer.load_state_dict(checkpoint["optimiser"])  # same two param groups, same order
+    return optimizer
 
-    B = args.micro_batch
 
-    assert total_batch_size % (B * T* ddp_world_size) == 0, "total_batch_size must be divisible by B * T * ddp_world_size"
-    grad_accum_steps = total_batch_size // (B * T * ddp_world_size)  # 524288 / (64 * 1024 * 1) = 8
-    
-    if master_process:
-        print(f"token budget: {total_tokens:,}")
-        print(f"total desired batch size: {total_batch_size:,} tokens")
-        print(f"=> micro batch size: {B}, sequence length: {T}, data parallel: {ddp_world_size}")
-        print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
-        print(f"=> max_steps: {max_steps} ({max_steps * total_batch_size:,} tokens), warmup_steps: {warmup_steps}")
-
-    # one settings dict, recorded in the log and in every checkpoint
-    run_settings = {
+def make_run_settings(B: int, world_size: int, grad_accum_steps: int) -> dict:
+    """One settings dict, recorded in the log and in every checkpoint."""
+    return {
         "total_tokens": total_tokens, "total_batch_size": total_batch_size,
-        "B": B, "T": T, "world_size": ddp_world_size, "grad_accum_steps": grad_accum_steps,
+        "B": B, "T": T, "world_size": world_size, "grad_accum_steps": grad_accum_steps,
         "max_steps": max_steps, "warmup_steps": warmup_steps, "max_lr": max_lr, "min_lr": min_lr,
         "eval_interval": eval_interval, "val_loss_steps": val_loss_steps, "ckpt_interval": ckpt_interval,
     }
 
-    # a resumed run must continue the same schedule; B and world_size may differ
-    MUST_MATCH = ["total_tokens", "total_batch_size", "T", "max_steps", "warmup_steps", "max_lr", "min_lr"]
-    if checkpoint:
-        saved = checkpoint["settings"]
-        diffs = {k: (saved[k], run_settings[k]) for k in MUST_MATCH if saved[k] != run_settings[k]}
-        assert not diffs, f"checkpoint {ckpt_path} has a different schedule (saved, now): {diffs}"
 
-    # ---- log file: rank 0 only, one JSON record per line ----
+# a resumed run must continue the same schedule; B and world_size may differ
+MUST_MATCH = ["total_tokens", "total_batch_size", "T", "max_steps", "warmup_steps", "max_lr", "min_lr"]
+
+
+def check_schedule(checkpoint, run_settings: dict, ckpt_path: str):
+    saved = checkpoint["settings"]
+    diffs = {k: (saved[k], run_settings[k]) for k in MUST_MATCH if saved[k] != run_settings[k]}
+    assert not diffs, f"checkpoint {ckpt_path} has a different schedule (saved, now): {diffs}"
+
+
+def prepare_log(log_file: str, checkpoint, start_step: int, run_settings: dict, ckpt_path):
+    """Fresh run: empty the log and write the config. Resume: keep what came before start_step."""
+    os.makedirs(os.path.dirname(log_file) or ".", exist_ok=True)
+    if checkpoint and os.path.exists(log_file):
+        # keep records before start_step, and the ckpt record at start_step; the rest is redone
+        with open(log_file) as f:
+            records = [json.loads(line) for line in f]
+        keep = [r for r in records
+                if "step" not in r or r["step"] < start_step
+                or (r["type"] == "ckpt" and r["step"] == start_step)]
+        with open(log_file, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in keep)
+    else:
+        open(log_file, "w").close()  # fresh run
+        append_log(log_file, {"type": "config", **run_settings})
+    if checkpoint:
+        append_log(log_file, {"type": "resume", "step": start_step, "from": ckpt_path, **run_settings})
+
+
+def restore_rng(checkpoint, device_type: str):
+    torch.set_rng_state(checkpoint["rng"]["cpu"].cpu())  # map_location put it on the GPU
+    if device_type == "cuda" and checkpoint["rng"]["cuda"] is not None:
+        torch.cuda.set_rng_state(checkpoint["rng"]["cuda"].cpu())
+
+
+@torch.no_grad()
+def evaluate(model, val_loader, dist: Dist) -> float:
+    """Mean loss over val_loss_steps fixed val batches (reset each time), averaged across ranks."""
+    model.eval()
+    val_loader.reset()
+    val_loss_accum = torch.zeros((), device=dist.device)
+    for _ in range(val_loss_steps):
+        x, y = val_loader.next_batch()
+        x, y = x.to(dist.device), y.to(dist.device)
+        with torch.autocast(device_type=dist.device_type, dtype=torch.bfloat16):
+            _, loss = model(x, y)
+        val_loss_accum += loss.detach() / val_loss_steps  # a mean over the batches
+    if dist.ddp:
+        all_reduce(val_loss_accum, op=ReduceOp.AVG)  # a mean over the ranks
+    model.train()
+    return val_loss_accum.item()
+
+
+def train_step(model, optimizer, train_loader, step: int, grad_accum_steps: int, dist: Dist) -> dict:
+    """One optimizer step over total_batch_size tokens; returns its metrics."""
+    t0 = time.time()
+    optimizer.zero_grad()
+    loss_accum = torch.zeros((), device=dist.device)
+    for micro_step in range(grad_accum_steps):
+        x, y = train_loader.next_batch()
+        x, y = x.to(dist.device), y.to(dist.device)
+        with torch.autocast(device_type=dist.device_type, dtype=torch.bfloat16):
+            _, loss = model(x, y)
+        loss = loss / grad_accum_steps  # keep the accumulated gradient a mean
+        loss_accum += loss.detach()
+        if dist.ddp:
+            # only all-reduce gradients on the last micro-step
+            model.require_backward_grad_sync = micro_step == grad_accum_steps - 1
+        loss.backward()
+    if dist.ddp:
+        all_reduce(loss_accum, op=ReduceOp.AVG)  # for logging
+
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    lr = get_lr(step)
+    for param_group in optimizer.param_groups:
+        param_group["lr"] = lr
+    optimizer.step()
+    syncronize_device(dist.device_type)
+
+    dt = time.time() - t0
+    tokens = train_loader.B * train_loader.T * grad_accum_steps * dist.world_size
+    return {"loss": loss_accum.item(), "lr": lr, "norm": norm.item(),
+            "dt_ms": dt * 1000, "tok_per_sec": tokens / dt}
+
+
+# -----------------------------------------------------------------------------
+# Training:  python train_gpt2.py [--resume latest]
+
+
+def main():
+    args = parse_args()
+    dist = setup_distributed()
+
+    # Optimisation 2: TF32 for float32 matmuls (set before compiling)
+    torch.set_float32_matmul_precision("high")
+    torch.manual_seed(1337)
+    if dist.device_type == "cuda":
+        torch.cuda.manual_seed(1337)
+    if dist.master:
+        print(f"using device_type: {dist.device_type}")
+
+    # ---- checkpoint (resume) first, so start_step is known everywhere below ----
+    checkpoint, ckpt_path = load_checkpoint(args.resume, args.log_dir, dist.device)
+    start_step = checkpoint["step"] if checkpoint else 0
+    if checkpoint and dist.master:
+        print(f"resuming from {ckpt_path} at step {start_step}")
+
+    raw_model, model = build_model(checkpoint, dist)
+    optimizer = build_optimizer(raw_model, checkpoint, dist)
+
+    # ---- batch layout ----
+    B = args.micro_batch
+    assert total_batch_size % (B * T * dist.world_size) == 0, "total_batch_size must be divisible by B * T * world_size"
+    grad_accum_steps = total_batch_size // (B * T * dist.world_size)  # 524288 / (64 * 1024 * 1) = 8
+    run_settings = make_run_settings(B, dist.world_size, grad_accum_steps)
+    if checkpoint:
+        check_schedule(checkpoint, run_settings, ckpt_path)
+    if dist.master:
+        print(f"token budget: {total_tokens:,}")
+        print(f"total desired batch size: {total_batch_size:,} tokens")
+        print(f"=> micro batch size: {B}, sequence length: {T}, data parallel: {dist.world_size}")
+        print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
+        print(f"=> max_steps: {max_steps} ({max_steps * total_batch_size:,} tokens), warmup_steps: {warmup_steps}")
+
+    # ---- log: rank 0 only, one JSON record per line ----
     log_file = os.path.join(args.log_dir, "log.txt")
-    if master_process:
-        os.makedirs(args.log_dir, exist_ok=True)
-        if checkpoint and os.path.exists(log_file):
-            # keep records before start_step, and the ckpt record at start_step; the rest is redone
-            with open(log_file) as f:
-                records = [json.loads(line) for line in f]
-            keep = [r for r in records
-                    if "step" not in r or r["step"] < start_step
-                    or (r["type"] == "ckpt" and r["step"] == start_step)]
-            with open(log_file, "w") as f:
-                f.writelines(json.dumps(r) + "\n" for r in keep)
-        else:
-            open(log_file, "w").close()  # fresh run
-            append_log(log_file, {"type": "config", **run_settings})
-        if checkpoint:
-            append_log(log_file, {"type": "resume", "step": start_step, "from": ckpt_path, **run_settings})
+    if dist.master:
+        prepare_log(log_file, checkpoint, start_step, run_settings, ckpt_path)
         print(f"logging to {log_file}")
 
-    train_loader = DataLoaderLite(B, T, ddp_rank, ddp_world_size, split="train")
-    val_loader = DataLoaderLite(B, T, ddp_rank, ddp_world_size, split="val")
+    # ---- data ----
+    train_loader = DataLoaderLite(B, T, dist.rank, dist.world_size, split="train")
+    val_loader = DataLoaderLite(B, T, dist.rank, dist.world_size, split="val")
     if checkpoint:
         train_loader.load_state(checkpoint["train_loader"])
-        torch.set_rng_state(checkpoint["rng"]["cpu"].cpu())  # map_location put it on the GPU
-        if device_type == "cuda" and checkpoint["rng"]["cuda"] is not None:
-            torch.cuda.set_rng_state(checkpoint["rng"]["cuda"].cpu())
+        restore_rng(checkpoint, dist.device_type)
 
-    last_val_loss, last_val_step = (checkpoint["val_loss"], checkpoint["val_step"]) if checkpoint else (None, None)
+    last_val = (checkpoint["val_loss"], checkpoint["val_step"]) if checkpoint else (None, None)
+
+    def checkpoint_now(step: int):
+        """Rank 0: save after `step` completed updates, and log it."""
+        if not dist.master:
+            return
+        path = os.path.join(args.log_dir, f"model_{step:05d}.pt")
+        save_checkpoint(path, raw_model, optimizer, step, train_loader.state(), *last_val, run_settings)
+        append_log(log_file, {"type": "ckpt", "step": step, "path": path})
+        print(f"saved checkpoint {path}")
+
+    # ---- the loop: validate (and maybe save), then train ----
     steps_done = start_step  # optimizer steps completed
-
     for step in range(start_step, max_steps):
         if args.stop_after is not None and step >= args.stop_after:
             break
 
-        last_step = (step == max_steps - 1)
+        if step % eval_interval == 0 or step == max_steps - 1:
+            last_val = (evaluate(model, val_loader, dist), step)
+            if dist.master:
+                print(f"step {step:4d} | val loss {last_val[0]:.4f}")
+                append_log(log_file, {"type": "val", "step": step, "val_loss": last_val[0]})
+            # checkpoint after `step` completed updates; don't re-save the starting checkpoint
+            if step > start_step and step % ckpt_interval == 0:
+                checkpoint_now(step)
 
-        if step%eval_interval==0 or last_step:
-            model.eval()
-            val_loader.reset()
-            with torch.no_grad():
-                val_loss_accum = torch.zeros((),device=device)
-                for _ in range(val_loss_steps):
-                    x,y = val_loader.next_batch()
-                    x,y = x.to(device), y.to(device)
-                    with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-                        logits, loss = model(x,y)
-                    val_loss_accum += loss.detach() / val_loss_steps  # a mean over the batches
-                
-            if ddp:
-                all_reduce(val_loss_accum, op=ReduceOp.AVG)
-            last_val_loss, last_val_step = val_loss_accum.item(), step
-
-            if master_process:
-                print(f"step {step:4d} | val loss {last_val_loss:.4f}")
-                append_log(log_file, {"type": "val", "step": step, "val_loss": last_val_loss})
-
-                # checkpoint after `step` completed updates, right after validating that model
-                if step > start_step and step % ckpt_interval == 0:  # don't re-save the starting checkpoint
-                    ckpt_path = os.path.join(args.log_dir, f"model_{step:05d}.pt")
-                    save_checkpoint(ckpt_path, raw_model, optimizer, step, train_loader.state(),
-                                    last_val_loss, last_val_step, run_settings)
-                    append_log(log_file, {"type": "ckpt", "step": step, "path": ckpt_path})
-                    print(f"saved checkpoint {ckpt_path}")
-
-            model.train()
-
-
-        t0 = time.time()
-        optimizer.zero_grad()
-        loss_accum = 0.0
-
-        for micro_step in range(grad_accum_steps):
-            x, y = train_loader.next_batch()
-            x, y = x.to(device), y.to(device)
-
-            with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-                logits, loss = model(x, y)
-
-            loss = loss / grad_accum_steps
-            loss_accum += loss.detach()
-
-            if ddp: 
-                model.require_backward_grad_sync = (micro_step == grad_accum_steps-1)
-            
-            loss.backward()
-
-        if ddp:
-            all_reduce(loss_accum, op=ReduceOp.AVG)
-
-        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        lr = get_lr(step)
-
-        for param_group in optimizer.param_groups:
-            param_group["lr"] = lr
-
-        optimizer.step()
-        syncronize_device(device_type)
-        t1 = time.time()
-        dt = (t1 - t0) * 1000  # in ms
-        tokens_per_sec = (B * T * grad_accum_steps * ddp_world_size ) / (t1 - t0)
-        if master_process:
+        m = train_step(model, optimizer, train_loader, step, grad_accum_steps, dist)
+        if dist.master:
             # peak GPU memory used so far by this process
-            mem = f" | peak mem {torch.cuda.max_memory_allocated() / 1e9:.1f}GB" if device_type == "cuda" else ""
-            print(
-                f"step {step:4d} | loss {loss_accum:.6f} | lr {lr:.4e} | norm {norm:.4f} "
-                f"| dt {dt:.2f}ms | tok/sec {tokens_per_sec:.2f}{mem}"
-            )
-            append_log(log_file, {
-                "type": "train", "step": step, "loss": float(loss_accum), "lr": lr,
-                "norm": float(norm), "dt_ms": round(dt, 2), "tok_per_sec": round(tokens_per_sec),
-            })
-
-        steps_done = step + 1  # last line of the loop body: counts only completed updates
+            mem = f" | peak mem {torch.cuda.max_memory_allocated() / 1e9:.1f}GB" if dist.device_type == "cuda" else ""
+            print(f"step {step:4d} | loss {m['loss']:.6f} | lr {m['lr']:.4e} | norm {m['norm']:.4f} "
+                  f"| dt {m['dt_ms']:.2f}ms | tok/sec {m['tok_per_sec']:.2f}{mem}")
+            append_log(log_file, {"type": "train", "step": step, "loss": m["loss"], "lr": m["lr"],
+                                  "norm": m["norm"], "dt_ms": round(m["dt_ms"], 2),
+                                  "tok_per_sec": round(m["tok_per_sec"])})
+        steps_done = step + 1  # counts only completed updates
 
     # ---- final checkpoint: all completed updates ----
-    if master_process and steps_done > start_step:
-        ckpt_path = os.path.join(args.log_dir, f"model_{steps_done:05d}.pt")
-        save_checkpoint(ckpt_path, raw_model, optimizer, steps_done, train_loader.state(),
-                        last_val_loss, last_val_step, run_settings)
-        append_log(log_file, {"type": "ckpt", "step": steps_done, "path": ckpt_path})
-        print(f"saved checkpoint {ckpt_path}")
+    if steps_done > start_step:
+        checkpoint_now(steps_done)
 
-    if ddp:
+    if dist.ddp:
         destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
