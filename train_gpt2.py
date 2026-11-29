@@ -2,7 +2,7 @@ import argparse
 import json
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import cast
 
 import torch
@@ -271,6 +271,9 @@ warmup_steps = round(warmup_frac * max_steps)    # 72
 eval_interval = 100   # validation every 100 steps and on the last step (21 evaluations)
 val_loss_steps = 20   # val batches per rank per evaluation: 20 x 64 x 1024 = 1.3M tokens on 1 GPU
 
+ckpt_interval = 500
+assert ckpt_interval%eval_interval==0, "save right after a validation, so each checkpoint has the validation loss as well"
+
 # Learning rate schedule: linear warmup, then cosine decay to min_lr
 
 
@@ -284,7 +287,25 @@ def get_lr(it: int) -> float:
     coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))  # 1 -> 0
     return min_lr + coeff * (max_lr - min_lr)
 
+def save_checkpoint(path, raw_model, optimizer,step, train_loader_state,val_loss, val_step, settings):
+    checkpoint = {
+        "model": raw_model.state_dict(),
+        "optimiser": optimizer.state_dict(),
+        "step": step,
+        "config": asdict(raw_model.config),
+        "settings": settings,
+        "train_loader": train_loader_state,
+        "val_loss": val_loss,
+        "val_step": val_step,
+        "rng": {
+            "cpu": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+        },
+    }
 
+    tmp=path+".tmp"
+    torch.save(checkpoint,tmp)
+    os.replace(tmp,path)
 
 
 def append_log(path: str, record: dict):
@@ -348,12 +369,11 @@ if __name__ == "__main__":
     # optimisation 5: vocab_size rounded up to a multiple of 128
     model = GPT(GPTConfig(vocab_size=50304))
     model.to(device)
+    raw_model = model
     # Optimisation 1
     model = torch.compile(model)
     if ddp:
         model=DDP(model,device_ids=[ddp_local_rank])
-    
-    raw_model = model.module if ddp else model
     
 
     optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device_type=device_type)
@@ -370,21 +390,27 @@ if __name__ == "__main__":
         print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
         print(f"=> max_steps: {max_steps} ({max_steps * total_batch_size:,} tokens), warmup_steps: {warmup_steps}")
 
+    # one settings dict, recorded in the log and in every checkpoint
+    run_settings = {
+        "total_tokens": total_tokens, "total_batch_size": total_batch_size,
+        "B": B, "T": T, "world_size": ddp_world_size, "grad_accum_steps": grad_accum_steps,
+        "max_steps": max_steps, "warmup_steps": warmup_steps, "max_lr": max_lr, "min_lr": min_lr,
+        "eval_interval": eval_interval, "val_loss_steps": val_loss_steps, "ckpt_interval": ckpt_interval,
+    }
+
     # ---- log file: rank 0 only, one JSON record per line ----
     log_file = os.path.join(args.log_dir, "log.txt")
     if master_process:
         os.makedirs(args.log_dir, exist_ok=True)
         open(log_file, "w").close()  # start fresh (a resumed run will keep it instead)
-        append_log(log_file, {
-            "type": "config", "total_tokens": total_tokens, "total_batch_size": total_batch_size,
-            "B": B, "T": T, "world_size": ddp_world_size, "grad_accum_steps": grad_accum_steps,
-            "max_steps": max_steps, "warmup_steps": warmup_steps, "max_lr": max_lr, "min_lr": min_lr,
-            "eval_interval": eval_interval, "val_loss_steps": val_loss_steps,
-        })
+        append_log(log_file, {"type": "config", **run_settings})
         print(f"logging to {log_file}")
 
     train_loader = DataLoaderLite(B, T, ddp_rank, ddp_world_size, split="train")
     val_loader = DataLoaderLite(B, T, ddp_rank, ddp_world_size, split="val")
+
+    last_val_loss, last_val_step = None, None
+    steps_done = 0  # optimizer steps completed
 
     for step in range(max_steps):
         if args.stop_after is not None and step >= args.stop_after:
@@ -406,11 +432,20 @@ if __name__ == "__main__":
                 
             if ddp:
                 all_reduce(val_loss_accum, op=ReduceOp.AVG)
-            
+            last_val_loss, last_val_step = val_loss_accum.item(), step
+
             if master_process:
-                print(f"step {step:4d} | val loss {val_loss_accum.item():.4f}")
-                append_log(log_file, {"type": "val", "step": step, "val_loss": val_loss_accum.item()})
-            
+                print(f"step {step:4d} | val loss {last_val_loss:.4f}")
+                append_log(log_file, {"type": "val", "step": step, "val_loss": last_val_loss})
+
+                # checkpoint after `step` completed updates, right after validating that model
+                if step > 0 and step % ckpt_interval == 0:
+                    ckpt_path = os.path.join(args.log_dir, f"model_{step:05d}.pt")
+                    save_checkpoint(ckpt_path, raw_model, optimizer, step, train_loader.state(),
+                                    last_val_loss, last_val_step, run_settings)
+                    append_log(log_file, {"type": "ckpt", "step": step, "path": ckpt_path})
+                    print(f"saved checkpoint {ckpt_path}")
+
             model.train()
 
 
@@ -458,6 +493,16 @@ if __name__ == "__main__":
                 "type": "train", "step": step, "loss": float(loss_accum), "lr": lr,
                 "norm": float(norm), "dt_ms": round(dt, 2), "tok_per_sec": round(tokens_per_sec),
             })
+
+        steps_done = step + 1  # last line of the loop body: counts only completed updates
+
+    # ---- final checkpoint: all completed updates ----
+    if master_process and steps_done > 0:
+        ckpt_path = os.path.join(args.log_dir, f"model_{steps_done:05d}.pt")
+        save_checkpoint(ckpt_path, raw_model, optimizer, steps_done, train_loader.state(),
+                        last_val_loss, last_val_step, run_settings)
+        append_log(log_file, {"type": "ckpt", "step": steps_done, "path": ckpt_path})
+        print(f"saved checkpoint {ckpt_path}")
 
     if ddp:
         destroy_process_group()
