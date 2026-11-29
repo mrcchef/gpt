@@ -308,6 +308,16 @@ def save_checkpoint(path, raw_model, optimizer,step, train_loader_state,val_loss
     os.replace(tmp,path)
 
 
+def find_latest_checkpoint(log_dir: str) -> str:
+    """Newest model_*.pt in log_dir; zero-padded names sort by step."""
+    if not os.path.isdir(log_dir):
+        raise FileNotFoundError(f"log dir {log_dir} does not exist")
+    ckpts = sorted(f for f in os.listdir(log_dir) if f.startswith("model_") and f.endswith(".pt"))
+    if not ckpts:
+        raise FileNotFoundError(f"no checkpoints (model_*.pt) in {log_dir}")
+    return os.path.join(log_dir, ckpts[-1])
+
+
 def append_log(path: str, record: dict):
     """Append one JSON record as a line, then close, so it is on disk at once."""
     with open(path, "a") as f:
@@ -331,7 +341,9 @@ if __name__ == "__main__":
     parser.add_argument("--stop_after", type=int, default=None,
                         help="stop after this many steps (for tests); the LR schedule still uses max_steps")
     parser.add_argument("--log_dir", default="log",
-                        help="folder for this run's log.txt (and, later, its checkpoints)")
+                        help="folder for this run's log.txt and checkpoints")
+    parser.add_argument("--resume", default=None,
+                        help="checkpoint to continue from: a path, or 'latest' for the newest in --log_dir")
     args = parser.parse_args()
 
     ddp = int(os.environ.get("RANK",-1))!=-1
@@ -366,17 +378,30 @@ if __name__ == "__main__":
     if device_type == "cuda":
         torch.cuda.manual_seed(1337)
 
+    # ---- resume: load the checkpoint first, so start_step is known everywhere below ----
+    checkpoint, ckpt_path = None, None
+    if args.resume is not None:
+        ckpt_path = find_latest_checkpoint(args.log_dir) if args.resume == "latest" else args.resume
+        checkpoint = torch.load(ckpt_path, map_location=device, weights_only=True)
+        if master_process:
+            print(f"resuming from {ckpt_path} at step {checkpoint['step']}")
+    start_step = checkpoint["step"] if checkpoint else 0
+
     # optimisation 5: vocab_size rounded up to a multiple of 128
-    model = GPT(GPTConfig(vocab_size=50304))
+    model_config = GPTConfig(**checkpoint["config"]) if checkpoint else GPTConfig(vocab_size=50304)
+    model = GPT(model_config)
     model.to(device)
+    if checkpoint:
+        model.load_state_dict(checkpoint["model"])  # plain model: no _orig_mod. / module. prefixes
     raw_model = model
     # Optimisation 1
     model = torch.compile(model)
     if ddp:
         model=DDP(model,device_ids=[ddp_local_rank])
-    
 
     optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4, device_type=device_type)
+    if checkpoint:
+        optimizer.load_state_dict(checkpoint["optimiser"])  # same two param groups, same order
 
     B = args.micro_batch
 
@@ -398,21 +423,45 @@ if __name__ == "__main__":
         "eval_interval": eval_interval, "val_loss_steps": val_loss_steps, "ckpt_interval": ckpt_interval,
     }
 
+    # a resumed run must continue the same schedule; B and world_size may differ
+    MUST_MATCH = ["total_tokens", "total_batch_size", "T", "max_steps", "warmup_steps", "max_lr", "min_lr"]
+    if checkpoint:
+        saved = checkpoint["settings"]
+        diffs = {k: (saved[k], run_settings[k]) for k in MUST_MATCH if saved[k] != run_settings[k]}
+        assert not diffs, f"checkpoint {ckpt_path} has a different schedule (saved, now): {diffs}"
+
     # ---- log file: rank 0 only, one JSON record per line ----
     log_file = os.path.join(args.log_dir, "log.txt")
     if master_process:
         os.makedirs(args.log_dir, exist_ok=True)
-        open(log_file, "w").close()  # start fresh (a resumed run will keep it instead)
-        append_log(log_file, {"type": "config", **run_settings})
+        if checkpoint and os.path.exists(log_file):
+            # keep records before start_step, and the ckpt record at start_step; the rest is redone
+            with open(log_file) as f:
+                records = [json.loads(line) for line in f]
+            keep = [r for r in records
+                    if "step" not in r or r["step"] < start_step
+                    or (r["type"] == "ckpt" and r["step"] == start_step)]
+            with open(log_file, "w") as f:
+                f.writelines(json.dumps(r) + "\n" for r in keep)
+        else:
+            open(log_file, "w").close()  # fresh run
+            append_log(log_file, {"type": "config", **run_settings})
+        if checkpoint:
+            append_log(log_file, {"type": "resume", "step": start_step, "from": ckpt_path, **run_settings})
         print(f"logging to {log_file}")
 
     train_loader = DataLoaderLite(B, T, ddp_rank, ddp_world_size, split="train")
     val_loader = DataLoaderLite(B, T, ddp_rank, ddp_world_size, split="val")
+    if checkpoint:
+        train_loader.load_state(checkpoint["train_loader"])
+        torch.set_rng_state(checkpoint["rng"]["cpu"].cpu())  # map_location put it on the GPU
+        if device_type == "cuda" and checkpoint["rng"]["cuda"] is not None:
+            torch.cuda.set_rng_state(checkpoint["rng"]["cuda"].cpu())
 
-    last_val_loss, last_val_step = None, None
-    steps_done = 0  # optimizer steps completed
+    last_val_loss, last_val_step = (checkpoint["val_loss"], checkpoint["val_step"]) if checkpoint else (None, None)
+    steps_done = start_step  # optimizer steps completed
 
-    for step in range(max_steps):
+    for step in range(start_step, max_steps):
         if args.stop_after is not None and step >= args.stop_after:
             break
 
@@ -439,7 +488,7 @@ if __name__ == "__main__":
                 append_log(log_file, {"type": "val", "step": step, "val_loss": last_val_loss})
 
                 # checkpoint after `step` completed updates, right after validating that model
-                if step > 0 and step % ckpt_interval == 0:
+                if step > start_step and step % ckpt_interval == 0:  # don't re-save the starting checkpoint
                     ckpt_path = os.path.join(args.log_dir, f"model_{step:05d}.pt")
                     save_checkpoint(ckpt_path, raw_model, optimizer, step, train_loader.state(),
                                     last_val_loss, last_val_step, run_settings)
@@ -497,7 +546,7 @@ if __name__ == "__main__":
         steps_done = step + 1  # last line of the loop body: counts only completed updates
 
     # ---- final checkpoint: all completed updates ----
-    if master_process and steps_done > 0:
+    if master_process and steps_done > start_step:
         ckpt_path = os.path.join(args.log_dir, f"model_{steps_done:05d}.pt")
         save_checkpoint(ckpt_path, raw_model, optimizer, steps_done, train_loader.state(),
                         last_val_loss, last_val_step, run_settings)
