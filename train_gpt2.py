@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 import time
 from dataclasses import dataclass
@@ -286,6 +287,12 @@ def get_lr(it: int) -> float:
 
 
 
+def append_log(path: str, record: dict):
+    """Append one JSON record as a line, then close, so it is on disk at once."""
+    with open(path, "a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
 def syncronize_device(device: str):
     if device == "cuda":
         torch.cuda.synchronize()
@@ -302,6 +309,8 @@ if __name__ == "__main__":
                         help="sequences per forward/backward (B); 64 is the largest that fits an A100 80GB")
     parser.add_argument("--stop_after", type=int, default=None,
                         help="stop after this many steps (for tests); the LR schedule still uses max_steps")
+    parser.add_argument("--log_dir", default="log",
+                        help="folder for this run's log.txt (and, later, its checkpoints)")
     args = parser.parse_args()
 
     ddp = int(os.environ.get("RANK",-1))!=-1
@@ -361,6 +370,19 @@ if __name__ == "__main__":
         print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
         print(f"=> max_steps: {max_steps} ({max_steps * total_batch_size:,} tokens), warmup_steps: {warmup_steps}")
 
+    # ---- log file: rank 0 only, one JSON record per line ----
+    log_file = os.path.join(args.log_dir, "log.txt")
+    if master_process:
+        os.makedirs(args.log_dir, exist_ok=True)
+        open(log_file, "w").close()  # start fresh (a resumed run will keep it instead)
+        append_log(log_file, {
+            "type": "config", "total_tokens": total_tokens, "total_batch_size": total_batch_size,
+            "B": B, "T": T, "world_size": ddp_world_size, "grad_accum_steps": grad_accum_steps,
+            "max_steps": max_steps, "warmup_steps": warmup_steps, "max_lr": max_lr, "min_lr": min_lr,
+            "eval_interval": eval_interval, "val_loss_steps": val_loss_steps,
+        })
+        print(f"logging to {log_file}")
+
     train_loader = DataLoaderLite(B, T, ddp_rank, ddp_world_size, split="train")
     val_loader = DataLoaderLite(B, T, ddp_rank, ddp_world_size, split="val")
 
@@ -387,6 +409,7 @@ if __name__ == "__main__":
             
             if master_process:
                 print(f"step {step:4d} | val loss {val_loss_accum.item():.4f}")
+                append_log(log_file, {"type": "val", "step": step, "val_loss": val_loss_accum.item()})
             
             model.train()
 
@@ -431,6 +454,10 @@ if __name__ == "__main__":
                 f"step {step:4d} | loss {loss_accum:.6f} | lr {lr:.4e} | norm {norm:.4f} "
                 f"| dt {dt:.2f}ms | tok/sec {tokens_per_sec:.2f}{mem}"
             )
+            append_log(log_file, {
+                "type": "train", "step": step, "loss": float(loss_accum), "lr": lr,
+                "norm": float(norm), "dt_ms": round(dt, 2), "tok_per_sec": round(tokens_per_sec),
+            })
 
     if ddp:
         destroy_process_group()
