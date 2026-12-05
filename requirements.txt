@@ -1,7 +1,10 @@
-torch
-numpy
-tiktoken
-transformers
-datasets
-tqdm
-ipykernel
+# torch is pinned to the CUDA 12.4 build: the GPU driver (550) supports CUDA <= 12.4,
+# and the default PyPI torch wheel targets a newer CUDA and cannot see the GPU.
+--extra-index-url https://download.pytorch.org/whl/cu124
+torch==2.6.0+cu124
+numpy==2.5.5
+tiktoken==0.14.0
+transformers==5.24.1
+datasets==5.2.0
+tqdm==4.70.1
+ipykernel==7.4.0
